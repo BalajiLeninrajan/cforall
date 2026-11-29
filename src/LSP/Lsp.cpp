@@ -1676,6 +1676,24 @@ bool alwaysKept( const std::string & name ) {
 	return names.count( name );
 }
 
+// Finds what Resolve would change in the text the dump shows for a declaration: it resolves array dimensions (which
+// then print with a cast, int [((unsigned long)2)]) and typeof. Bodies and initializers are not shown.
+struct ResolvedText final : public ast::WithShortCircuiting {
+	bool found = false;
+	void previsit( const ast::CompoundStmt * ) { visit_children = false; }
+	void previsit( const ast::Init * ) { visit_children = false; }
+	void previsit( const ast::Expr * ) { visit_children = false; }
+	void previsit( const ast::ArrayType * type ) { if ( type->dimension ) found = true; }
+	void previsit( const ast::PointerType * type ) { if ( type->dimension ) found = true; }
+	void previsit( const ast::TypeofType * ) { found = true; }
+};
+
+bool resolveChangesText( const ast::Decl * decl ) {
+	ast::Pass<ResolvedText> pass;
+	decl->accept( pass );
+	return pass.core.found;
+}
+
 std::string typeKey( char kind, const std::string & name ) {
 	return std::string( 1, kind ) + name;
 }
@@ -1731,7 +1749,8 @@ class Pruner {
 		} else {
 			keep( i );
 		} // if
-		if ( alwaysKept( decl->name ) ) keep( i );
+		// The dump shows a pruned declaration as it was before Resolve.
+		if ( alwaysKept( decl->name ) || resolveChangesText( decl ) ) keep( i );
 	}
 
 	void keep( size_t i ) {
