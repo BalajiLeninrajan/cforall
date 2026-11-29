@@ -1853,24 +1853,24 @@ class Pruner {
 };
 
 // Records what a declaration uses: names, types and links to other declarations.
-struct UseCollector final {
+struct UseCollector final : public ast::WithVisitorRef<UseCollector> {
 	Pruner & p;
-	std::unordered_set<const ast::Expr *> callees, members;
+	std::unordered_set<const ast::Expr *> members;
 	UseCollector( Pruner & p ) : p( p ) {}
 
+	// ast::Pass doesn't visit the function of an UntypedExpr.
 	void previsit( const ast::UntypedExpr * expr ) {
-		if ( expr->func.as<ast::NameExpr>() ) callees.insert( expr->func.get() );
+		if ( auto name = expr->func.as<ast::NameExpr>() ) {
+			p.useCall( name->name );
+		} else if ( expr->func ) {
+			expr->func->accept( *visitor );
+		} // if
 	}
 	void previsit( const ast::UntypedMemberExpr * expr ) {
 		if ( expr->member.as<ast::NameExpr>() ) members.insert( expr->member.get() );
 	}
 	void previsit( const ast::NameExpr * expr ) {
-		if ( members.count( expr ) ) return;
-		if ( callees.count( expr ) ) {
-			p.useCall( expr->name );
-		} else {
-			p.useValue( expr->name );
-		} // if
+		if ( ! members.count( expr ) ) p.useValue( expr->name );
 	}
 	void previsit( const ast::VariableExpr * expr ) { p.useVar( expr->var ); }
 	void previsit( const ast::MemberExpr * expr ) { p.useVar( expr->member ); }
