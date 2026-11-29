@@ -1698,6 +1698,20 @@ std::string typeKey( char kind, const std::string & name ) {
 	return std::string( 1, kind ) + name;
 }
 
+// The names of the type variables a type mentions.
+struct TypeVarNames final {
+	std::unordered_set<std::string> names;
+	void previsit( const ast::TypeInstType * type ) { names.insert( type->name ); }
+};
+
+// A parameter that can take more than one argument: a tuple or a ttype (List...).
+bool spreads( const ast::Type * type ) {
+	while ( auto ref = dynamic_cast<const ast::ReferenceType *>( type ) ) type = ref->base;
+	if ( dynamic_cast<const ast::TupleType *>( type ) ) return true;
+	auto inst = dynamic_cast<const ast::TypeInstType *>( type );
+	return inst && inst->kind == ast::TypeDecl::Ttype;
+}
+
 // Finds what the kept part of the unit can reach. A function, variable or type outside the kept part can only matter
 // to it through its name: Resolve looks functions and variables up by name, and types by name or through the links
 // the passes before it made. So the kept part starts with every declaration that can't be pruned (and the names the
@@ -1724,11 +1738,91 @@ class Pruner {
 	std::unordered_set<std::string> called, values, types, rootNames;
 	std::vector<std::string> calledOrder;
 	std::deque<size_t> toVisit;
+	// Function names with an overload whose result has one of its own type variables. In freeResult no parameter
+	// binds it (forall( T ) T make(), malloc, prng), so a call can have any type, a struct nothing names included.
+	// In boundResult a parameter does (*?, ?[?]), so a call has any type when an argument has.
+	std::unordered_set<std::string> freeResult, boundResult;
+	// The calls with an argument of any type, by called name: which arguments are of any type, and whether they line
+	// up with the parameters one to one (no tuple among them).
+	struct OpenCall {
+		std::vector<bool> open;
+		bool exact = true;
+	};
+	std::unordered_map<std::string, std::vector<OpenCall>> openCalls;
+	std::unordered_set<std::string> openCallKeys;
+
+	void noteResult( const ast::FunctionDecl * func ) {
+		if ( func->type_params.empty() ) return;
+		std::unordered_set<std::string> own;
+		for ( const ast::TypeDecl * param : func->type_params ) own.insert( param->name );
+		ast::Pass<TypeVarNames> inResult, inParams;
+		for ( const ast::DeclWithType * ret : func->returns ) ret->get_type()->accept( inResult );
+		bool poly = false, unbound = false;
+		for ( const std::string & name : inResult.core.names ) {
+			if ( ! own.count( name ) ) continue;
+			if ( ! poly ) {
+				for ( const ast::DeclWithType * param : func->params ) param->get_type()->accept( inParams );
+			} // if
+			poly = true;
+			if ( ! inParams.core.names.count( name ) ) unbound = true;
+		} // for
+		if ( unbound ) {
+			freeResult.insert( func->name );
+		} else if ( poly ) {
+			boundResult.insert( func->name );
+		} // if
+	}
+
+	// Could this expression have any type, a struct that nothing names included?
+	bool open( const ast::Expr * expr ) const {
+		if ( auto call = dynamic_cast<const ast::UntypedExpr *>( expr ) ) {
+			auto name = call->func.as<ast::NameExpr>();
+			if ( ! name ) return false;
+			if ( freeResult.count( name->name ) ) return true;
+			if ( ! boundResult.count( name->name ) ) return false;
+			for ( const ast::Expr * arg : call->args ) {
+				if ( open( arg ) ) return true;
+			} // for
+			return false;
+		} // if
+		if ( auto e = dynamic_cast<const ast::ConditionalExpr *>( expr ) ) return open( e->arg2 ) || open( e->arg3 );
+		if ( auto e = dynamic_cast<const ast::CommaExpr *>( expr ) ) return open( e->arg2 );
+		if ( auto e = dynamic_cast<const ast::AddressExpr *>( expr ) ) return open( e->arg );
+		const std::vector<ast::ptr<ast::Expr>> * exprs = nullptr;
+		if ( auto e = dynamic_cast<const ast::UntypedTupleExpr *>( expr ) ) exprs = &e->exprs;
+		if ( auto e = dynamic_cast<const ast::TupleExpr *>( expr ) ) exprs = &e->exprs;
+		if ( exprs ) {
+			for ( const ast::Expr * e : *exprs ) {
+				if ( open( e ) ) return true;
+			} // for
+		} // if
+		return false;
+	}
+
+	// Records a call of `name` whose arguments include one of any type. Only the first argument of a constructor or
+	// destructor counts, as in callable.
+	void useOpenArgs( const std::string & name, const std::vector<ast::ptr<ast::Expr>> & args ) {
+		OpenCall call;
+		bool any = false;
+		size_t n = CodeGen::isCtorDtor( name ) ? std::min<size_t>( 1, args.size() ) : args.size();
+		std::string key = name + '\0';
+		for ( size_t i = 0; i < n; i += 1 ) {
+			bool o = open( args[i] );
+			any = any || o;
+			call.open.push_back( o );
+			if ( args[i].as<ast::UntypedTupleExpr>() || args[i].as<ast::TupleExpr>() ) call.exact = false;
+			key += o ? '1' : '0';
+		} // for
+		if ( ! any ) return;
+		key += call.exact ? 'e' : 'n';
+		if ( openCallKeys.insert( key ).second ) openCalls[name].push_back( std::move( call ) );
+	}
 
 	void add( const ast::Decl * decl ) {
 		size_t i = cands.size();
 		cands.push_back( { decl } );
 		byPtr.emplace( decl, i );
+		if ( auto func = dynamic_cast<const ast::FunctionDecl *>( decl ) ) noteResult( func );
 		if ( auto dwt = dynamic_cast<const ast::DeclWithType *>( decl ) ) {
 			if ( dynamic_cast<const ast::InlineMemberDecl *>( decl ) ) {
 				keep( i );
@@ -1824,13 +1918,32 @@ class Pruner {
 
 	// A function can be the target of a call only if each parameter can be given an argument. For a constructor or
 	// destructor, the first parameter is enough: Resolve notes that a type has a user-defined one, which changes how
-	// the type's objects are initialized.
+	// the type's objects are initialized. A parameter no value can be given to can still take an argument of any type
+	// (see open): in a call whose arguments line up with the parameters, the one in its place, and otherwise any.
 	bool callable( const ast::FunctionDecl * func ) const {
 		size_t n = CodeGen::isCtorDtor( func->name ) ? std::min<size_t>( 1, func->params.size() ) : func->params.size();
+		std::vector<bool> ok( n );
+		size_t bad = 0;
+		bool exact = true;
 		for ( size_t i = 0; i < n; i += 1 ) {
-			if ( ! existable( func->params[i]->get_type() ) ) return false;
+			const ast::Type * type = func->params[i]->get_type();
+			ok[i] = existable( type );
+			if ( ! ok[i] ) bad += 1;
+			if ( spreads( type ) ) exact = false;
 		} // for
-		return true;
+		if ( bad == 0 ) return true;
+		auto found = openCalls.find( func->name );
+		if ( found == openCalls.end() ) return false;
+		for ( const OpenCall & call : found->second ) {
+			if ( exact && call.exact && call.open.size() == n ) {
+				bool fits = true;
+				for ( size_t i = 0; i < n; i += 1 ) fits = fits && ( ok[i] || call.open[i] );
+				if ( fits ) return true;
+			} else if ( bad <= size_t( std::count( call.open.begin(), call.open.end(), true ) ) ) {
+				return true;
+			} // if
+		} // for
+		return false;
 	}
 
 	// Keeps the called functions that have become callable. True if it kept one.
@@ -1881,6 +1994,7 @@ struct UseCollector final : public ast::WithVisitorRef<UseCollector> {
 	void previsit( const ast::UntypedExpr * expr ) {
 		if ( auto name = expr->func.as<ast::NameExpr>() ) {
 			p.useCall( name->name );
+			p.useOpenArgs( name->name, expr->args );
 		} else if ( expr->func ) {
 			expr->func->accept( *visitor );
 		} // if
@@ -1913,8 +2027,9 @@ struct UseCollector final : public ast::WithVisitorRef<UseCollector> {
 	}
 	void previsit( const ast::TypeInstType * type ) { p.useDecl( type->base ); }
 	void previsit( const ast::TraitInstType * type ) { p.useDecl( type->base ); }
-	// Satisfying an assertion looks its name up.
+	// Satisfying an assertion looks its name up. A local function's result can make a call open (Pruner::open).
 	void previsit( const ast::FunctionDecl * decl ) {
+		p.noteResult( decl );
 		for ( const ast::DeclWithType * assertion : decl->assertions ) p.useCall( assertion->name );
 	}
 	void previsit( const ast::TypeDecl * decl ) {
@@ -1946,6 +2061,7 @@ void pruneUnreachable( ast::TranslationUnit & unit ) {
 		if ( prunable( decl ) ) {
 			p.add( decl );
 		} else {
+			if ( auto func = dynamic_cast<const ast::FunctionDecl *>( decl ) ) p.noteResult( func );
 			roots.push_back( decl );
 		} // if
 	} // for
