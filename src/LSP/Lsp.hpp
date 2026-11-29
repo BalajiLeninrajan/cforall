@@ -36,6 +36,7 @@ struct Options {
 	std::string input;									// the preprocessed input file
 	bool stopAfterResolve = false;						// --lsp-stop-after-resolve
 	std::vector<std::string> skipBodies;				// --lsp-skip-bodies
+	bool pruneHeaders = false;							// --lsp-prune-headers
 };
 
 // True when --lsp was given. Diagnostics then go into the dump instead of stderr.
@@ -81,6 +82,11 @@ bool skipsBody( const CodeLocation & location );
 // Resolve: the passes before it still see the bodies, and calls need only the declarations. The passes after it
 // must not check an emptied body against what the function should do (Fix Init's constructor checks).
 void skipBodies( ast::TranslationUnit & unit );
+
+// With --lsp-prune-headers, takes out of the unit the global declarations of the prelude and of the files where
+// skipsBody is true that the rest of the unit cannot reach, so Resolve and the passes after it don't walk them. Call
+// right before Resolve. The snapshot still dumps them, in their old place: nothing changes them after this.
+void pruneUnreachable( ast::TranslationUnit & unit );
 
 // Builds decls, refs, exprs and scopes from the resolved (or partially
 // resolved) translation unit. Call at most once.

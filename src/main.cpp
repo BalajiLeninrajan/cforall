@@ -318,6 +318,12 @@ int main( int argc, char * argv[] ) {
 			// Resolving the bodies of the functions in the library headers is most of the work from here on, and
 			// the dump has nothing from inside them.
 			LSP::skipBodies( transUnit );
+			if ( LSP::options.pruneHeaders ) {
+				NewPass( "LSP Prune" );
+				Stats::Time::StartBlock( "LSP Prune" );
+				LSP::pruneUnreachable( transUnit );
+				Stats::Time::StopBlock();
+			} // if
 			// Statements that fail to resolve are recorded and left unresolved, so the rest of the unit can still be
 			// dumped. Declarations that fail are left unresolved by the pass itself, which throws at the end.
 			SemanticErrorException resolveErrors;
@@ -459,7 +465,7 @@ int main( int argc, char * argv[] ) {
 
 static const char optstring[] = ":c:ghilLmNnpdP:S:twW:D:";
 
-enum { PreludeDir = 128, LspOut, LspFocus, LspCOut, LspStopAfterResolve, LspSkipBodies };
+enum { PreludeDir = 128, LspOut, LspFocus, LspCOut, LspStopAfterResolve, LspSkipBodies, LspPruneHeaders };
 static struct option long_opts[] = {
 	{ "colors", required_argument, nullptr, 'c' },
 	{ "gdb", no_argument, nullptr, 'g' },
@@ -479,6 +485,7 @@ static struct option long_opts[] = {
 	{ "lsp-c-out", required_argument, nullptr, LspCOut },
 	{ "lsp-stop-after-resolve", no_argument, nullptr, LspStopAfterResolve },
 	{ "lsp-skip-bodies", required_argument, nullptr, LspSkipBodies },
+	{ "lsp-prune-headers", no_argument, nullptr, LspPruneHeaders },
 	{ "statistics", required_argument, nullptr, 'S' },
 	{ "tree", no_argument, nullptr, 't' },
 	{ "", no_argument, nullptr, 0 },					// -w
@@ -506,6 +513,7 @@ static const char * description[] = {
 	"<file> LSP mode: also generate C into file",	// no flag
 	"LSP mode: skip the passes after Resolve and code generation", // no flag
 	"<directory> LSP mode: empty the bodies of functions defined under directory before Resolve (repeatable)", // no flag
+	"LSP mode: before Resolve, drop the prelude's and the --lsp-skip-bodies files' declarations nothing else reaches", // no flag
 	"<option-list> enable profiling information: counters, heap, time, all, none", // -S
 	"building cfa standard lib",						// -t
 	"",													// -w
@@ -645,6 +653,9 @@ static void parse_cmdline( int argc, char * argv[] ) {
 			break;
 		  case LspSkipBodies:
 			LSP::options.skipBodies.push_back( optarg );
+			break;
+		  case LspPruneHeaders:
+			LSP::options.pruneHeaders = true;
 			break;
 		  case 'S':										// enable profiling information, argument comma separated list of names
 			Stats::parse_params( optarg );

@@ -46,6 +46,7 @@
 #include "AST/TranslationUnit.hpp"
 #include "AST/Type.hpp"
 #include "CodeGen/GenType.hpp"
+#include "CodeGen/OperatorTable.hpp"
 #include "Common/ErrorObjects.hpp"
 
 using json = nlohmann::json;
@@ -1640,6 +1641,333 @@ void skipBodies( ast::TranslationUnit & unit ) {
 	} // for
 }
 
+// ---------------------------------------------------------------------------
+// Pruning the headers
+
+namespace {
+
+// The declarations pruneUnreachable took out of the unit, each with its place in the unit's list, and the place of
+// each declaration it left there. The snapshot dumps the pruned ones where they were, so the dump is unchanged.
+std::vector<std::pair<size_t, ast::ptr<ast::Decl>>> prunedDecls;
+std::unordered_map<const ast::Decl *, size_t> keptPlaces;
+
+// Names that Resolve and the passes after it call without the program spelling them: conditions (?!=? with 0),
+// the function call operator tried on every call, construction, destruction and assignment of temporaries, array
+// elements and fields, the loops Fix Init and Box write, enumeration ranges and attributes, keyword casts, waitfor
+// and Fix Init's atexit. A function with one of these names is kept when it could be a candidate (Pruner::callable).
+const std::vector<std::string> implicitCalls = {
+	"?()", "?{}", "^?{}", "?=?", "?!=?", "?==?", "?<?", "?<=?", "?>?", "?>=?", "?+?", "?-?", "?*?", "?/?", "?&?",
+	"?|?", "?[?]", "*?", "!?", "++?", "--?", "?++", "?--", "?+=?", "?-=?",
+	"lowerBound", "upperBound", "succ", "pred", "succ_unsafe", "pred_unsafe", "fromInt", "fromInt_unsafe",
+	"fromInstance", "posn", "label", "value", "Countof",
+	"get_monitor", "get_coroutine", "get_thread", "get_generator", "main", "atexit", "__builtin_memset",
+	"__builtin_memcpy",
+};
+
+// Declarations that the passes after Resolve find by name, or that the C they write uses by name without resolving
+// it: exception handling (__cfaehm_*), virtual casts and type ids (__cfavir_*, __cfatid_*), waitfor, and the special
+// declarations Find Global Decls records. They are always kept.
+bool alwaysKept( const std::string & name ) {
+	static const std::set<std::string> names = { "__waitfor_internal", "__acceptable_t", "__waitfor_mask_t",
+		"monitor$", "thread$", "coroutine$", "generator$", "intptr", "__Destructor", "__destroy_Destructor" };
+	for ( const char * prefix : { "__cfaehm_", "__cfavir_", "__cfatid_" } ) {
+		if ( startsWith( name, prefix ) ) return true;
+	} // for
+	return names.count( name );
+}
+
+std::string typeKey( char kind, const std::string & name ) {
+	return std::string( 1, kind ) + name;
+}
+
+// Finds what the kept part of the unit can reach. A function, variable or type outside the kept part can only matter
+// to it through its name: Resolve looks functions and variables up by name, and types by name or through the links
+// the passes before it made. So the kept part starts with every declaration that can't be pruned (and the names the
+// translator uses itself) and grows to a fixed point:
+// - a type (struct, union, enum) is reachable when a kept declaration names it, through pointers too;
+// - a variable is kept when its name is used;
+// - an enumeration is kept when the name of one of its enumerators is used;
+// - a function is kept when its name is used as a value (all of them), or when it is called (by the program, as an
+//   assertion of a kept function, or by the translator) and each parameter could be given an argument: see
+//   callable;
+// - a declaration a kept node points at (VariableExpr::var, the base of a type) is kept.
+// Traits, type declarations, static assertions and anything else unusual are always kept.
+class Pruner {
+  public:
+	struct Candidate {
+		const ast::Decl * decl;
+		bool kept = false;
+	};
+	std::vector<Candidate> cands;
+	std::unordered_map<const ast::Decl *, size_t> byPtr;
+	std::unordered_map<std::string, std::vector<size_t>> byName;			// functions and variables
+	std::unordered_map<std::string, std::vector<size_t>> byType;			// aggregates, by typeKey
+	std::unordered_map<std::string, std::vector<size_t>> byEnumerator;
+	std::unordered_set<std::string> called, values, types, rootNames;
+	std::vector<std::string> calledOrder;
+	std::deque<size_t> toVisit;
+
+	void add( const ast::Decl * decl ) {
+		size_t i = cands.size();
+		cands.push_back( { decl } );
+		byPtr.emplace( decl, i );
+		if ( auto dwt = dynamic_cast<const ast::DeclWithType *>( decl ) ) {
+			if ( dynamic_cast<const ast::InlineMemberDecl *>( decl ) ) {
+				keep( i );
+			} else {
+				byName[dwt->name].push_back( i );
+			} // if
+		} else if ( dynamic_cast<const ast::StructDecl *>( decl ) ) {
+			byType[typeKey( 's', decl->name )].push_back( i );
+		} else if ( dynamic_cast<const ast::UnionDecl *>( decl ) ) {
+			byType[typeKey( 'u', decl->name )].push_back( i );
+		} else if ( auto enumDecl = dynamic_cast<const ast::EnumDecl *>( decl ) ) {
+			byType[typeKey( 'e', decl->name )].push_back( i );
+			for ( const ast::Decl * member : enumDecl->members ) byEnumerator[member->name].push_back( i );
+		} else if ( dynamic_cast<const ast::TraitDecl *>( decl ) ) {
+			// Trait members are expanded into the assertions of the functions that use the trait, so a trait is
+			// kept without what it names.
+			cands[i].kept = true;
+		} else {
+			keep( i );
+		} // if
+		if ( alwaysKept( decl->name ) ) keep( i );
+	}
+
+	void keep( size_t i ) {
+		if ( cands[i].kept ) return;
+		cands[i].kept = true;
+		toVisit.push_back( i );
+	}
+
+	void keepAll( const std::unordered_map<std::string, std::vector<size_t>> & index, const std::string & key ) {
+		auto found = index.find( key );
+		if ( found == index.end() ) return;
+		for ( size_t i : found->second ) keep( i );
+	}
+
+	void useDecl( const ast::Decl * decl ) {
+		if ( ! decl ) return;
+		auto found = byPtr.find( decl );
+		if ( found != byPtr.end() ) keep( found->second );
+	}
+
+	// A link made by a pass before Resolve, which can be to an older copy of the declaration.
+	void useVar( const ast::DeclWithType * var ) {
+		if ( ! var ) return;
+		auto found = byPtr.find( var );
+		if ( found != byPtr.end() ) return keep( found->second );
+		auto named = byName.find( var->name );
+		if ( named != byName.end() && ! var->mangleName.empty() ) {
+			for ( size_t i : named->second ) {
+				if ( static_cast<const ast::DeclWithType *>( cands[i].decl )->mangleName == var->mangleName ) keep( i );
+			} // for
+		} // if
+		useCall( var->name );
+	}
+
+	void useValue( const std::string & name ) {
+		if ( ! values.insert( name ).second ) return;
+		keepAll( byName, name );
+		keepAll( byEnumerator, name );
+	}
+
+	void useCall( const std::string & name ) {
+		if ( ! called.insert( name ).second ) return;
+		calledOrder.push_back( name );
+		keepAll( byEnumerator, name );
+		auto named = byName.find( name );
+		if ( named == byName.end() ) return;
+		for ( size_t i : named->second ) {
+			if ( ! dynamic_cast<const ast::FunctionDecl *>( cands[i].decl ) ) keep( i );	// a function pointer
+		} // for
+	}
+
+	void useType( const std::string & key ) {
+		if ( types.insert( key ).second ) keepAll( byType, key );
+	}
+
+	// Could a value of this type be passed to a parameter of it? A struct or union only if it is reachable: a value
+	// of one comes from a declaration, a cast or a call, and each of those names it. A pointer can always be given
+	// (0, a void * or a polymorphic result like malloc's), and so can a C enum (an int), a type variable and
+	// anything else unusual.
+	bool existable( const ast::Type * type ) const {
+		while ( auto ref = dynamic_cast<const ast::ReferenceType *>( type ) ) type = ref->base;
+		if ( auto inst = dynamic_cast<const ast::StructInstType *>( type ) ) return types.count( typeKey( 's', inst->name ) );
+		if ( auto inst = dynamic_cast<const ast::UnionInstType *>( type ) ) return types.count( typeKey( 'u', inst->name ) );
+		if ( auto tuple = dynamic_cast<const ast::TupleType *>( type ) ) {
+			for ( const ast::Type * t : tuple->types ) {
+				if ( ! existable( t ) ) return false;
+			} // for
+		} // if
+		return true;
+	}
+
+	// A function can be the target of a call only if each parameter can be given an argument. For a constructor or
+	// destructor, the first parameter is enough: Resolve notes that a type has a user-defined one, which changes how
+	// the type's objects are initialized.
+	bool callable( const ast::FunctionDecl * func ) const {
+		size_t n = CodeGen::isCtorDtor( func->name ) ? std::min<size_t>( 1, func->params.size() ) : func->params.size();
+		for ( size_t i = 0; i < n; i += 1 ) {
+			if ( ! existable( func->params[i]->get_type() ) ) return false;
+		} // for
+		return true;
+	}
+
+	// Keeps the called functions that have become callable. True if it kept one.
+	bool keepCallable() {
+		bool more = false;
+		for ( size_t k = 0; k < calledOrder.size(); k += 1 ) {
+			auto named = byName.find( calledOrder[k] );
+			if ( named == byName.end() ) continue;
+			for ( size_t i : named->second ) {
+				if ( cands[i].kept ) continue;
+				auto func = dynamic_cast<const ast::FunctionDecl *>( cands[i].decl );
+				if ( func && callable( func ) ) {
+					keep( i );
+					more = true;
+				} // if
+			} // for
+		} // for
+		return more;
+	}
+
+	// A call of a name that has declarations, none of them suitable, is an error about those declarations ("Invalid
+	// application of existing declaration(s)"); with none at all, it is "No alternatives". So each called name that
+	// only pruned declarations have keeps its first one. True if it kept one.
+	bool keepOneOfEach() {
+		bool more = false;
+		for ( const std::string & name : calledOrder ) {
+			if ( rootNames.count( name ) ) continue;
+			auto named = byName.find( name );
+			if ( named == byName.end() ) continue;
+			bool any = false;
+			for ( size_t i : named->second ) any = any || cands[i].kept;
+			if ( ! any ) {
+				keep( named->second.front() );
+				more = true;
+			} // if
+		} // for
+		return more;
+	}
+};
+
+// Records what a declaration uses: names, types and links to other declarations.
+struct UseCollector final {
+	Pruner & p;
+	std::unordered_set<const ast::Expr *> callees, members;
+	UseCollector( Pruner & p ) : p( p ) {}
+
+	void previsit( const ast::UntypedExpr * expr ) {
+		if ( expr->func.as<ast::NameExpr>() ) callees.insert( expr->func.get() );
+	}
+	void previsit( const ast::UntypedMemberExpr * expr ) {
+		if ( expr->member.as<ast::NameExpr>() ) members.insert( expr->member.get() );
+	}
+	void previsit( const ast::NameExpr * expr ) {
+		if ( members.count( expr ) ) return;
+		if ( callees.count( expr ) ) {
+			p.useCall( expr->name );
+		} else {
+			p.useValue( expr->name );
+		} // if
+	}
+	void previsit( const ast::VariableExpr * expr ) { p.useVar( expr->var ); }
+	void previsit( const ast::MemberExpr * expr ) { p.useVar( expr->member ); }
+	void previsit( const ast::QualifiedNameExpr * expr ) {
+		p.useDecl( expr->type_decl );
+		if ( ! expr->type_name.empty() ) p.useType( typeKey( 'e', expr->type_name ) );
+		p.useValue( expr->name );
+	}
+	void previsit( const ast::KeywordCastExpr * expr ) { p.useCall( expr->concrete_target.getter ); }
+	void previsit( const ast::StructInstType * type ) {
+		p.useType( typeKey( 's', type->name ) );
+		p.useDecl( type->base );
+	}
+	void previsit( const ast::UnionInstType * type ) {
+		p.useType( typeKey( 'u', type->name ) );
+		p.useDecl( type->base );
+	}
+	void previsit( const ast::EnumInstType * type ) {
+		p.useType( typeKey( 'e', type->name ) );
+		p.useDecl( type->base );
+	}
+	void previsit( const ast::TypeInstType * type ) { p.useDecl( type->base ); }
+	void previsit( const ast::TraitInstType * type ) { p.useDecl( type->base ); }
+	// Satisfying an assertion looks its name up.
+	void previsit( const ast::FunctionDecl * decl ) {
+		for ( const ast::DeclWithType * assertion : decl->assertions ) p.useCall( assertion->name );
+	}
+	void previsit( const ast::TypeDecl * decl ) {
+		for ( const ast::DeclWithType * assertion : decl->assertions ) p.useCall( assertion->name );
+	}
+	void previsit( const ast::StructDecl * decl ) {
+		p.useType( typeKey( 's', decl->name ) );
+		p.useDecl( decl->parent );
+	}
+	void previsit( const ast::UnionDecl * decl ) { p.useType( typeKey( 'u', decl->name ) ); }
+	void previsit( const ast::EnumDecl * decl ) {
+		p.useType( typeKey( 'e', decl->name ) );
+		for ( const ast::EnumInstType * inlined : decl->inlinedDecl ) previsit( inlined );
+	}
+};
+
+// The prelude, and the files under the --lsp-skip-bodies directories other than the focus files.
+bool prunable( const ast::Decl * decl ) {
+	return decl->linkage.is_builtin || skipsBody( decl->location );
+}
+
+} // namespace
+
+void pruneUnreachable( ast::TranslationUnit & unit ) {
+	if ( ! options.pruneHeaders ) return;
+	Pruner p;
+	std::vector<const ast::Decl *> roots;
+	for ( const ast::Decl * decl : unit.decls ) {
+		if ( prunable( decl ) ) {
+			p.add( decl );
+		} else {
+			roots.push_back( decl );
+		} // if
+	} // for
+	if ( p.cands.empty() ) return;
+
+	ast::Pass<UseCollector> collector( p );
+	for ( const ast::Decl * decl : roots ) {
+		// A declaration in the same scope with the same name and type conflicts with this one.
+		if ( auto dwt = dynamic_cast<const ast::DeclWithType *>( decl ) ) {
+			p.rootNames.insert( dwt->name );
+			p.useCall( dwt->name );
+		} // if
+		decl->accept( collector );
+	} // for
+	for ( const std::string & name : implicitCalls ) p.useCall( name );
+	p.useDecl( unit.global.dereference );
+	p.useDecl( unit.global.dtorStruct );
+	p.useDecl( unit.global.dtorDestroy );
+	do {
+		while ( ! p.toVisit.empty() ) {
+			size_t i = p.toVisit.front();
+			p.toVisit.pop_front();
+			p.cands[i].decl->accept( collector );
+		} // while
+	} while ( p.keepCallable() || p.keepOneOfEach() || ! p.toVisit.empty() );
+
+	std::list<ast::ptr<ast::Decl>> kept;
+	size_t place = 0;
+	for ( ast::ptr<ast::Decl> & decl : unit.decls ) {
+		auto found = p.byPtr.find( decl.get() );
+		if ( found != p.byPtr.end() && ! p.cands[found->second].kept ) {
+			prunedDecls.emplace_back( place, std::move( decl ) );
+		} else {
+			keptPlaces.emplace( decl.get(), place );
+			kept.push_back( std::move( decl ) );
+		} // if
+		place += 1;
+	} // for
+	unit.decls = std::move( kept );
+}
+
 void snapshot( const ast::TranslationUnit & unit ) {
 	if ( dumper ) return;
 	loadSource();
@@ -1655,9 +1983,18 @@ void snapshot( const ast::TranslationUnit & unit ) {
 	} // for
 
 	ast::Pass<DumpCore> pass( *dumper );
+	// The declarations pruneUnreachable took out go back in their places, so ids come out as without pruning.
+	size_t next = 0;
 	for ( const ast::Decl * decl : unit.decls ) {
+		auto place = keptPlaces.find( decl );
+		if ( place != keptPlaces.end() ) {
+			for ( ; next < prunedDecls.size() && prunedDecls[next].first < place->second; next += 1 ) {
+				prunedDecls[next].second->accept( pass );
+			} // for
+		} // if
 		decl->accept( pass );
 	} // for
+	for ( ; next < prunedDecls.size(); next += 1 ) prunedDecls[next].second->accept( pass );
 	for ( const ast::Expr * expr : resolvedExprs ) {
 		expr->accept( pass );
 	} // for
